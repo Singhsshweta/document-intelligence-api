@@ -312,10 +312,12 @@ def _add_msg_bot(answer: str, sources: list):
                     seen = set()
                     for s in sources:
                         src = s.get("source") or "unknown"
-                        if src not in seen:
-                            seen.add(src)
+                        page = s.get("page")
+                        label = f"{src} · p.{page}" if page else src
+                        if label not in seen:
+                            seen.add(label)
                             with ui.element("span").classes("source-pill"):
-                                ui.label(src)
+                                ui.label(label)
 
 
 def _add_msg_error(text: str):

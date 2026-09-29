@@ -49,6 +49,7 @@ class Source(BaseModel):
     text: str = Field(..., description="Snippet of source text")
     # Fix #11: source can be None if metadata is missing — must be Optional
     source: Optional[str] = Field(default=None, description="Document name")
+    page: Optional[int] = Field(default=None, description="Page number (PDFs)")
 
 
 class ChatResponse(BaseResponse):

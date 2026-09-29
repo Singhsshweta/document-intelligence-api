@@ -90,12 +90,53 @@ Query Classifier (Rule + LLM)
 
 ---
 
+## 📑 Built for real financial documents
+
+* **Table-aware PDF extraction** (`pdfplumber`): tables such as income statements and balance sheets are extracted as Markdown tables (long ones split by rows, header repeated) instead of being flattened into broken text. Table text is removed from the prose chunks so numbers are not duplicated.
+* **Page-level citations**: every chunk carries its page number, the LLM sees `[file, page N]` tags, and the API/UI return sources like `report.pdf · p.47`, so any figure can be verified.
+* **Persistent storage**: uploaded files, chunk metadata and the FAISS index are saved under `data/` and reloaded on startup. Re-uploading a file with the same name replaces it.
+
+**Known limits:** scanned/image-only PDFs need OCR (not supported yet, upload is rejected with a clear message); structured queries are still keyword-routed.
+
+---
+
+## 🕸️ LangGraph Workflow
+
+Query handling is orchestrated with **LangGraph** (`backend/graph.py`) as an explicit state graph instead of nested if/else logic. The RAG branch is **self-corrective**: if the retrieved chunks are graded as not relevant, the LLM rewrites the query and retrieval is retried (capped at `MAX_RETRIES`) before answering.
+
+```mermaid
+graph TD;
+    START([start]) --> classify
+    classify -.-> chitchat
+    classify -.-> structured
+    classify -.-> retrieve
+    retrieve --> grade
+    grade -.->|relevant| generate
+    grade -.->|not relevant, retries left| rewrite
+    grade -.->|no chunks after retry| not_found
+    rewrite --> retrieve
+    chitchat --> END([end])
+    structured --> END
+    generate --> END
+    not_found --> END
+```
+
+Run the tests (no Ollama needed, they use a fake LLM/retriever):
+
+```bash
+pip install pytest
+pytest tests -q
+```
+
+---
+
 ## ⚙️ Tech Stack
 
 **Backend**
 
 * FastAPI
 * LangChain
+* LangGraph
 * FAISS
 * Sentence Transformers
 * Ollama (LLaMA3)
@@ -103,7 +144,7 @@ Query Classifier (Rule + LLM)
 **Data Processing**
 
 * Pandas
-* PyPDF2
+* pdfplumber
 
 **Frontend**
 

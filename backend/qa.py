@@ -1,32 +1,51 @@
 import io
+import json
+import os
 import re
+import shutil
 import traceback
 from typing import List, Dict, Any, Optional
 
 import pandas as pd
-from PyPDF2 import PdfReader
+import pdfplumber
 
-# Fix #1: Updated imports for newer LangChain
-from langchain_ollama import OllamaLLM
 from langchain_community.vectorstores import FAISS
 from langchain_core.prompts import PromptTemplate
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter  # Fix #7
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+from backend.graph import build_qa_graph
+
+MAX_TABLE_CHUNK_ROWS = 25  # long tables are split by rows, header repeated
 
 
 class DocumentQA:
-    def __init__(self):
+    def __init__(self, embeddings=None, llm=None, data_dir: str = "data"):
+        """
+        embeddings / llm can be injected (used by tests); by default the local
+        Hugging Face embedding model and Ollama Llama 3 are used.
+        Everything uploaded is persisted under `data_dir`, so documents
+        survive a server restart.
+        """
         self.docs = []
         self.structured_data = []
-        self._passages = []  # Fix #3: will now actually be populated
+        self._passages = []
         self._vectorstore = None
 
-        self.embeddings = HuggingFaceEmbeddings(
-            model_name="all-MiniLM-L6-v2"
-        )
+        self.data_dir = data_dir
+        self.upload_dir = os.path.join(data_dir, "uploads")
+        self.index_dir = os.path.join(data_dir, "index")
+        self.meta_path = os.path.join(data_dir, "state.json")
+        os.makedirs(self.upload_dir, exist_ok=True)
 
-        # Fix #1: Use updated OllamaLLM class
-        self.llm = OllamaLLM(model="llama3:8b")
+        if embeddings is None:
+            from langchain_huggingface import HuggingFaceEmbeddings
+            embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+        self.embeddings = embeddings
+
+        if llm is None:
+            from langchain_ollama import OllamaLLM
+            llm = OllamaLLM(model="llama3:8b")
+        self.llm = llm
 
         self.default_role = "You are a helpful financial analyst."
 
@@ -55,61 +74,181 @@ Answer:
             input_variables=["context", "question", "role"]
         )
 
+        # LangGraph workflow (routing + self-corrective RAG); see backend/graph.py
+        self.graph = build_qa_graph(self)
+
+        self._load_state()
+
+    # -------------------------------
+    # PERSISTENCE
+    # -------------------------------
+    def _save_state(self):
+        os.makedirs(self.data_dir, exist_ok=True)
+        with open(self.meta_path, "w", encoding="utf-8") as f:
+            json.dump({"docs": self.docs, "passages": self._passages}, f)
+        if self._vectorstore:
+            self._vectorstore.save_local(self.index_dir)
+        elif os.path.isdir(self.index_dir):
+            shutil.rmtree(self.index_dir)
+
+    def _load_state(self):
+        if not os.path.exists(self.meta_path):
+            return
+        try:
+            with open(self.meta_path, encoding="utf-8") as f:
+                state = json.load(f)
+            self.docs = state.get("docs", [])
+            self._passages = state.get("passages", [])
+
+            if os.path.isdir(self.index_dir):
+                self._vectorstore = FAISS.load_local(
+                    self.index_dir,
+                    self.embeddings,
+                    allow_dangerous_deserialization=True,  # our own files
+                )
+            else:
+                self._build_vectorstore()
+
+            # Excel files are re-read from disk for the Pandas engine
+            for d in self.docs:
+                if d["type"] == "excel":
+                    path = os.path.join(self.upload_dir, d["name"])
+                    if os.path.exists(path):
+                        self.structured_data.append(
+                            {"name": d["name"], "dataframe": pd.read_excel(path)}
+                        )
+        except Exception:
+            traceback.print_exc()
+            print("Could not restore saved state - starting empty.")
+            self.docs, self._passages, self._vectorstore = [], [], None
+            self.structured_data = []
+
     # -------------------------------
     # FILE PROCESSING
     # -------------------------------
     def add_file(self, filename: str, file_bytes: bytes):
+        filename = os.path.basename(filename)  # never trust client paths
         try:
-            ext = filename.lower()
+            if any(d["name"] == filename for d in self.docs):
+                self._remove_from_memory(filename)  # re-upload replaces old copy
 
-            if ext.endswith(".pdf"):
-                text = self._extract_text_from_pdf_bytes(file_bytes)
+            lower = filename.lower()
+            if lower.endswith(".pdf"):
+                new_passages = self._passages_from_pdf(file_bytes, filename)
                 ftype = "pdf"
 
-            elif ext.endswith((".xls", ".xlsx")):
+            elif lower.endswith((".xls", ".xlsx")):
                 df = pd.read_excel(io.BytesIO(file_bytes))
-
-                self.structured_data.append({
-                    "name": filename,
-                    "dataframe": df
-                })
-
-                text = self._convert_df_to_text(df)
+                self.structured_data.append({"name": filename, "dataframe": df})
+                text = self._clean_text(self._convert_df_to_text(df))
+                new_passages = self._split_into_passages(text, filename, "excel", None)
                 ftype = "excel"
 
             else:
                 raise ValueError("Unsupported file type")
 
-            text = self._clean_text(text)
+            if not new_passages:
+                raise ValueError(
+                    "No extractable text found (scanned PDFs are not supported yet)"
+                )
+
+            with open(os.path.join(self.upload_dir, filename), "wb") as f:
+                f.write(file_bytes)
 
             self.docs.append({
                 "name": filename,
-                "text": text,
                 "type": ftype,
-                "size": len(text)
+                "size": sum(len(p["text"]) for p in new_passages),
             })
-
-            new_passages = self._split_into_passages(text, filename, ftype)
-            self._passages.extend(new_passages)  # Fix #3: populate _passages
+            self._passages.extend(new_passages)
             self._add_to_vectorstore(new_passages)
+            self._save_state()
 
         except Exception:
             traceback.print_exc()
             raise
 
-    # -------------------------------
-    # TEXT EXTRACTION
-    # -------------------------------
-    def _extract_text_from_pdf_bytes(self, b: bytes) -> str:
-        reader = PdfReader(io.BytesIO(b))
-        texts = []
+    def _remove_from_memory(self, name: str):
+        self.docs = [d for d in self.docs if d["name"] != name]
+        self.structured_data = [d for d in self.structured_data if d["name"] != name]
+        self._passages = [p for p in self._passages if p["source"] != name]
+        self._build_vectorstore()
 
-        for i, page in enumerate(reader.pages, start=1):
-            txt = page.extract_text()
-            if txt:
-                texts.append(f"[page {i}]\n{txt}")
+    def delete_file(self, name: str):
+        self._remove_from_memory(name)
+        path = os.path.join(self.upload_dir, os.path.basename(name))
+        if os.path.exists(path):
+            os.remove(path)
+        self._save_state()
 
-        return "\n".join(texts)
+    def clear(self):
+        self.docs, self._passages, self.structured_data = [], [], []
+        self._vectorstore = None
+        shutil.rmtree(self.upload_dir, ignore_errors=True)
+        os.makedirs(self.upload_dir, exist_ok=True)
+        self._save_state()
+
+    # -------------------------------
+    # PDF EXTRACTION (table-aware, page-aware)
+    # -------------------------------
+    @staticmethod
+    def _table_to_markdown(rows: List[List[Optional[str]]]) -> List[str]:
+        """Convert a pdfplumber table into markdown lines (header + rows)."""
+        cleaned = [
+            [re.sub(r"\s+", " ", (c or "")).strip() for c in row] for row in rows
+        ]
+        cleaned = [r for r in cleaned if any(r)]
+        if len(cleaned) < 2:
+            return []
+        width = max(len(r) for r in cleaned)
+        cleaned = [r + [""] * (width - len(r)) for r in cleaned]
+        lines = ["| " + " | ".join(r) + " |" for r in cleaned]
+        lines.insert(1, "|" + "---|" * width)
+        return lines
+
+    def _passages_from_pdf(self, b: bytes, source: str) -> List[Dict]:
+        passages = []
+
+        with pdfplumber.open(io.BytesIO(b)) as pdf:
+            for page_no, page in enumerate(pdf.pages, start=1):
+                tables = page.find_tables()
+                table_boxes = [t.bbox for t in tables]
+
+                # prose = everything on the page that is NOT inside a table
+                def outside_tables(obj, boxes=table_boxes):
+                    if obj.get("object_type") != "char":
+                        return True
+                    x, y = (obj["x0"] + obj["x1"]) / 2, (obj["top"] + obj["bottom"]) / 2
+                    return not any(
+                        x0 <= x <= x1 and t0 <= y <= t1 for x0, t0, x1, t1 in boxes
+                    )
+
+                prose = page.filter(outside_tables).extract_text() or ""
+                prose = self._clean_text(prose)
+                if prose:
+                    passages.extend(
+                        self._split_into_passages(prose, source, "pdf", page_no)
+                    )
+
+                for t in tables:
+                    lines = self._table_to_markdown(t.extract())
+                    if not lines:
+                        continue
+                    header, sep, body = lines[0], lines[1], lines[2:]
+                    for i in range(0, max(len(body), 1), MAX_TABLE_CHUNK_ROWS):
+                        rows = body[i:i + MAX_TABLE_CHUNK_ROWS]
+                        text = "\n".join([header, sep] + rows)
+                        passages.append({
+                            "text": text,
+                            "source": source,
+                            "metadata": {
+                                "source": source,
+                                "type": "table",
+                                "page": page_no,
+                                "chunk_id": len(passages),
+                            },
+                        })
+        return passages
 
     def _convert_df_to_text(self, df: pd.DataFrame) -> str:
         lines = []
@@ -126,22 +265,18 @@ Answer:
     # -------------------------------
     # CHUNKING
     # -------------------------------
-    def _split_into_passages(self, text: str, source: str, dtype: str) -> List[Dict]:
-        """Fix #7: Use RecursiveCharacterTextSplitter instead of raw char offsets."""
+    def _split_into_passages(
+        self, text: str, source: str, dtype: str, page: Optional[int]
+    ) -> List[Dict]:
         chunks = self.text_splitter.split_text(text)
         passages = []
 
         for i, chunk in enumerate(chunks):
             if len(chunk.strip()) > 50:
-                passages.append({
-                    "text": chunk,
-                    "source": source,  # Fix #3: store source at top level for easy filtering
-                    "metadata": {
-                        "source": source,
-                        "type": dtype,
-                        "chunk_id": i
-                    }
-                })
+                meta = {"source": source, "type": dtype, "chunk_id": i}
+                if page is not None:
+                    meta["page"] = page
+                passages.append({"text": chunk, "source": source, "metadata": meta})
 
         return passages
 
@@ -159,23 +294,31 @@ Answer:
             self._vectorstore.add_texts(texts, metadatas=metadatas)
         else:
             self._vectorstore = FAISS.from_texts(
-                texts,
-                embedding=self.embeddings,
-                metadatas=metadatas
+                texts, embedding=self.embeddings, metadatas=metadatas
             )
 
     def _build_vectorstore(self):
-        """Fix #2: Implement the missing method called by main.py's delete endpoint."""
         if self._passages:
-            texts = [p["text"] for p in self._passages]
-            metadatas = [p["metadata"] for p in self._passages]
             self._vectorstore = FAISS.from_texts(
-                texts,
+                [p["text"] for p in self._passages],
                 embedding=self.embeddings,
-                metadatas=metadatas
+                metadatas=[p["metadata"] for p in self._passages],
             )
         else:
             self._vectorstore = None
+
+    # -------------------------------
+    # CONTEXT FORMATTING (used by the LangGraph generate node)
+    # -------------------------------
+    @staticmethod
+    def _format_context(docs) -> str:
+        blocks = []
+        for d in docs:
+            src = d.metadata.get("source", "unknown")
+            page = d.metadata.get("page")
+            tag = f"[{src}, page {page}]" if page else f"[{src}]"
+            blocks.append(f"{tag}\n{d.page_content}")
+        return "\n\n".join(blocks)
 
     # -------------------------------
     # QUERY CLASSIFICATION
@@ -271,49 +414,6 @@ Generate 1-2 concise business insights.
         return self.llm.invoke(prompt)
 
     # -------------------------------
-    # RAG WITH FILTERING
-    # -------------------------------
-    def _rag_answer(self, question: str, documents: Optional[List[str]], role: str, k: int):
-        retriever = self._vectorstore.as_retriever(search_kwargs={"k": k})
-
-        # Fix #4: Use invoke() instead of deprecated get_relevant_documents()
-        docs = retriever.invoke(question)
-
-        # Apply document filtering
-        if documents:
-            docs = [d for d in docs if d.metadata.get("source") in documents]
-
-        if not docs:
-            return {
-                "answer": "No relevant information found.",
-                "sources": []
-            }
-
-        context = "\n\n".join([d.page_content for d in docs])
-
-        prompt_input = {
-            "context": context,
-            "question": question,
-            "role": role
-        }
-
-        # Fix #6: Remove unconditional insight generation from RAG answers
-        answer = self.llm.invoke(self.prompt.format(**prompt_input))
-
-        sources = [
-            {
-                "text": d.page_content[:200],
-                "source": d.metadata.get("source", "unknown")
-            }
-            for d in docs
-        ]
-
-        return {
-            "answer": answer,
-            "sources": sources
-        }
-
-    # -------------------------------
     # MAIN QA FUNCTION
     # -------------------------------
     def answer_question(self, question, top_k=3, documents=None, role=None):
@@ -324,18 +424,19 @@ Generate 1-2 concise business insights.
                     "sources": []
                 }
 
-            query_type = self._classify_query(question)
             final_role = role.strip() if role else self.default_role
 
-            if query_type == "chitchat":
-                return self._handle_chitchat(question, final_role)
+            state = self.graph.invoke({
+                "question": question,
+                "role": final_role,
+                "top_k": top_k,
+                "documents": documents,
+            })
 
-            if query_type == "structured":
-                return self._handle_dataframe_query(question)
-
-            k = 5 if len(question) > 100 else top_k
-
-            return self._rag_answer(question, documents, final_role, k)
+            return {
+                "answer": state.get("answer", ""),
+                "sources": state.get("sources", []),
+            }
 
         except Exception:
             traceback.print_exc()

@@ -146,24 +146,7 @@ def list_documents():
 @app.delete("/document/{name}")
 def delete_document(name: str):
     try:
-        # Remove from docs
-        qa_system.docs = [
-            d for d in qa_system.docs if d["name"] != name
-        ]
-
-        # Fix #9: Also remove from structured_data (was missing)
-        qa_system.structured_data = [
-            d for d in qa_system.structured_data if d["name"] != name
-        ]
-
-        # Fix #3: _passages is now actually populated, so this filter works
-        qa_system._passages = [
-            p for p in qa_system._passages if p["source"] != name
-        ]
-
-        # Fix #2: _build_vectorstore() is now defined in qa.py
-        qa_system._vectorstore = None
-        qa_system._build_vectorstore()
+        qa_system.delete_file(name)
 
         return {
             "status": "success",
@@ -183,10 +166,7 @@ def delete_document(name: str):
 @app.delete("/clear", response_model=ClearResponse)
 def clear_documents():
     try:
-        qa_system.docs = []
-        qa_system._passages = []
-        qa_system._vectorstore = None
-        qa_system.structured_data = []
+        qa_system.clear()
 
         return {
             "status": "success",
