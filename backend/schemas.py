@@ -1,5 +1,9 @@
 from pydantic import BaseModel, Field
-from typing import List, Optional
+from typing import List, Literal, Optional
+
+
+LocalModel = Literal["gemma4:e4b", "llama3.2:latest"]
+DEFAULT_MODEL: LocalModel = "gemma4:e4b"
 
 
 # -------------------------------
@@ -16,11 +20,30 @@ class BaseResponse(BaseModel):
 # -------------------------------
 # REQUEST MODELS
 # -------------------------------
+class ChatTurn(BaseModel):
+    question: str = Field(min_length=1, max_length=1200)
+    answer: str = Field(max_length=2000)
+
+
 class ChatRequest(BaseModel):
     question: str = Field(
         ...,
         min_length=1,
         description="User query"
+    )
+
+    model: Optional[LocalModel] = Field(
+        default=None,
+        description="Local Ollama model. Omit to use the server default.",
+    )
+
+    extended_thinking: bool = Field(
+        default=False,
+        description="Enable extended thinking for Gemma 4 on this question.",
+    )
+
+    history: List[ChatTurn] = Field(
+        default_factory=list, max_length=3, description="Recent turns for the same document selection"
     )
 
     role: Optional[str] = Field(
@@ -50,6 +73,7 @@ class Source(BaseModel):
     # Fix #11: source can be None if metadata is missing — must be Optional
     source: Optional[str] = Field(default=None, description="Document name")
     page: Optional[int] = Field(default=None, description="Page number (PDFs)")
+    sheet: Optional[str] = Field(default=None, description="Worksheet name (Excel)")
 
 
 class ChatResponse(BaseResponse):

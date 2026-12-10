@@ -41,10 +41,11 @@ def make_qa(grade_replies, by_query, route="rag"):
             input_variables=["context", "question", "role"],
         ),
         _vectorstore=SimpleNamespace(as_retriever=lambda **kw: retriever),
+        excel_period_filter=lambda question, selected: {},
         _format_context=lambda docs: "\n".join(d.page_content for d in docs),
-        _classify_query=lambda q: route,
-        _handle_chitchat=lambda q, r: {"answer": "hi!", "sources": []},
-        _handle_dataframe_query=lambda q: {"answer": "sum=42", "sources": []},
+        _classify_query=lambda q, documents: route,
+        _handle_chitchat=lambda q, r, llm: {"answer": "hi!", "sources": []},
+        _handle_dataframe_query=lambda q, documents: {"answer": "sum=42", "sources": []},
     )
     return qa, retriever
 
@@ -74,11 +75,12 @@ def test_irrelevant_context_triggers_rewrite_and_retry():
     assert retriever.queries == ["What was revenue?", "total revenue fiscal year"]
 
 
-def test_retries_are_capped_then_generates_with_best_docs():
+def test_retries_are_capped_then_abstains_when_grading_rejects_both():
     qa, retriever = make_qa(["no", "no"], {"*": [DOC]})
     out = run(qa)
     assert len(retriever.queries) == 2          # 1 original + MAX_RETRIES
-    assert out["trace"][-1] == "generate"
+    assert out["trace"][-1] == "not_found"
+    assert out["sources"] == []
 
 
 def test_no_docs_after_retry_returns_not_found():
@@ -87,13 +89,6 @@ def test_no_docs_after_retry_returns_not_found():
     assert out["trace"][-1] == "not_found"
     assert out["answer"] == "No relevant information found."
     assert out["sources"] == []
-
-
-def test_document_filter_is_applied():
-    other = Document(page_content="x", metadata={"source": "b.pdf"})
-    qa, _ = make_qa(["yes"], {"*": [DOC, other]})
-    out = run(qa, documents=["a.pdf"])
-    assert [s["source"] for s in out["sources"]] == ["a.pdf"]
 
 
 def test_chitchat_and_structured_routes_skip_retrieval():

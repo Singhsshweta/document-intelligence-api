@@ -1,256 +1,90 @@
-# 🧠 AI Document Intelligence System (RAG + Structured Reasoning)
+# Document Intelligence API
 
-An end-to-end AI system that analyzes documents using a **hybrid approach combining Retrieval-Augmented Generation (RAG) and structured data reasoning**.
+A local financial document assistant with a FastAPI backend and a NiceGUI interface. Upload a PDF or Excel workbook, select the documents to search, and ask a question. Answers show the source filenames and, when available, PDF pages or Excel worksheet names.
 
-Unlike basic RAG apps, this system intelligently routes queries to the most appropriate pipeline — enabling both **contextual understanding** and **numerical analysis**.
+## Demo
 
----
+[![Watch the financial workbook demo](docs/media/financial-workbook-demo.jpg)](docs/media/financial-workbook-demo.mp4?raw=true)
 
-## 🚀 Key Features
+The 36-second recording uses ITOCHU’s published quarterly Excel workbook. It shows a sales question in plain language, asks the user which net profit measure they mean, then opens the IFRS source excerpt for the confirmed answer. [Watch or download the MP4](docs/media/financial-workbook-demo.mp4?raw=true). [Source workbook](https://www.itochu.co.jp/en/ir/finance/financial_data/index.html).
 
-### 📂 Document Processing
+## Run locally
 
-* Upload PDF and Excel (.xls/.xlsx) files
-* Automatic text extraction and chunking
-* Vector indexing using FAISS
+Use Python 3.11 and a supported Ollama installation. The supported targets are Windows x64, macOS on both Apple Silicon and Intel, and standard glibc Linux on x64 or ARM64. Other systems require compatible Python dependencies and a local Ollama runtime.
 
----
+### macOS and Linux
 
-### 🧠 Intelligent Query Routing
+From the repository root:
 
-Automatically classifies user queries into:
-
-* 📊 **Structured Queries** → handled using Pandas (Excel analysis)
-* 📄 **Unstructured Queries** → handled using RAG (LLM + FAISS)
-* 💬 **General Queries** → handled directly by LLM
-
----
-
-### 🔗 Hybrid AI Architecture
-
-#### 1. RAG Pipeline (Unstructured Data)
-
-* Embedding generation using Sentence Transformers
-* Semantic search using FAISS
-* Context-aware answer generation via LLM
-
-#### 2. Structured Data Engine
-
-* Direct DataFrame operations:
-
-  * Sum / Total
-  * Average / Mean
-  * Max / Min
-* Ensures accurate numerical results (no hallucination)
-
----
-
-### 📊 Insight Generation
-
-* Converts raw outputs into **business insights** using LLM
-* Bridges gap between data → decision-making
-
----
-
-### 📚 Source Attribution
-
-* Displays document sources used in answers
-* Improves transparency and trust
-
----
-
-### 🎭 Role-Based Responses
-
-* Custom system prompts:
-
-  * “You are a financial analyst”
-  * “Explain like a teacher”
-
----
-
-## 🏗️ System Architecture
-
-```
-User Query
-     ↓
-Query Classifier (Rule + LLM)
-     ↓
--------------------------------
-| Structured | RAG | General |
--------------------------------
-     ↓            ↓
- Pandas        FAISS + LLM
-     ↓            ↓
-     -------- Merge --------
-               ↓
-      Insight Generation (LLM)
-               ↓
-            Response
+```sh
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 ```
 
----
+### Windows PowerShell
 
-## 📑 Built for real financial documents
+From the repository root:
 
-* **Table-aware PDF extraction** (`pdfplumber`): tables such as income statements and balance sheets are extracted as Markdown tables (long ones split by rows, header repeated) instead of being flattened into broken text. Table text is removed from the prose chunks so numbers are not duplicated.
-* **Page-level citations**: every chunk carries its page number, the LLM sees `[file, page N]` tags, and the API/UI return sources like `report.pdf · p.47`, so any figure can be verified.
-* **Persistent storage**: uploaded files, chunk metadata and the FAISS index are saved under `data/` and reloaded on startup. Re-uploading a file with the same name replaces it.
-
-**Known limits:** scanned/image-only PDFs need OCR (not supported yet, upload is rejected with a clear message); structured queries are still keyword-routed.
-
----
-
-## 🕸️ LangGraph Workflow
-
-Query handling is orchestrated with **LangGraph** (`backend/graph.py`) as an explicit state graph instead of nested if/else logic. The RAG branch is **self-corrective**: if the retrieved chunks are graded as not relevant, the LLM rewrites the query and retrieval is retried (capped at `MAX_RETRIES`) before answering.
-
-```mermaid
-graph TD;
-    START([start]) --> classify
-    classify -.-> chitchat
-    classify -.-> structured
-    classify -.-> retrieve
-    retrieve --> grade
-    grade -.->|relevant| generate
-    grade -.->|not relevant, retries left| rewrite
-    grade -.->|no chunks after retry| not_found
-    rewrite --> retrieve
-    chitchat --> END([end])
-    structured --> END
-    generate --> END
-    not_found --> END
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Run the tests (no Ollama needed, they use a fake LLM/retriever):
+### Start the app
 
-```bash
-pip install pytest
-pytest tests -q
+Install Ollama using the instructions for [Windows](https://docs.ollama.com/windows), [macOS](https://docs.ollama.com/macos), or [Linux](https://docs.ollama.com/linux). Start Ollama and pull the models:
+
+```sh
+ollama pull gemma4:e4b
+ollama pull llama3.2:latest
 ```
 
----
+Gemma 4 is selected by default. **Extended thinking** is off by default and available only for Gemma. Turning it on may increase response time. Use **Local model** in the UI to switch to Llama 3.2 for the next question. API callers can pass either model tag in the `model` field of `POST /ask` and set `extended_thinking` to `true` for Gemma. Set `DOCUMENT_OLLAMA_MODEL` to one of those tags to change the backend default for requests that omit that field. Run the backend and frontend commands in separate terminals from the repository root.
 
-## ⚙️ Tech Stack
+| System | Backend | Frontend |
+| --- | --- | --- |
+| macOS or Linux | `.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1` | `.venv/bin/python -m frontend.app` |
+| Windows PowerShell | `.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1` | `.\.venv\Scripts\python.exe -m frontend.app` |
 
-**Backend**
+Open the UI at <http://127.0.0.1:8080>. The backend caches the MiniLM embedding model on first use. Run one backend worker against the local `data/` directory. Set `DOCUMENT_DATA_DIR` in the backend environment to put uploads and indexes on a different disk or in an encrypted folder. Use an absolute path when launching the backend from different directories.
 
-* FastAPI
-* LangChain
-* LangGraph
-* FAISS
-* Sentence Transformers
-* Ollama (LLaMA3)
+## Choose document storage
 
-**Data Processing**
+On the first launch, choose the default folder or enter the full path to an existing folder on your computer. A custom location keeps the library in a `Document Intelligence` subfolder. The app remembers the choice on restart. Use **Storage location** in the sidebar to switch libraries. Files and indexes remain in the library where they were saved. The `DOCUMENT_DATA_DIR` environment variable sets a fixed location for managed installs.
 
-* Pandas
-* pdfplumber
+## Try the demo
 
-**Frontend**
+Choose **Load sample report**, then send the suggested question. The fictional Meridian Materials report gives FY24 net profit as **USD 14.2 million**. Open the page 2 source beneath the answer to check the report excerpt. The demo uses the same indexing and search pipeline as your own uploads.
 
-* NiceGUI
+## Run without internet
 
----
+Install the Python dependencies, pull both Ollama models, and start the backend once while online so it can cache the MiniLM embedding model. Keep using the same model cache when offline. Start Ollama with [cloud features disabled](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features). Set `HF_HUB_OFFLINE=1` before starting the backend with the command above. In PowerShell, use `$env:HF_HUB_OFFLINE = "1"`. Run the frontend as usual.
 
-## 🔄 Workflow
+## Ask questions
 
-1. Upload documents (PDF/Excel)
-2. System:
+- For PDFs, try “What risks does management identify?” PDF text and tables are indexed with page numbers. Image-only PDFs require OCR before upload.
+- For Excel, try “What is the sum of Revenue in the Current sheet?” Select one workbook or include its filename, and name the sheet if the workbook has multiple populated sheets. The calculation supports sum, average, minimum, and maximum over one numeric column. Filtered, grouped, and cross-workbook calculations are outside this workflow.
+- For financial workbooks, use common terms such as “product sales,” “pre-tax earnings,” or “interest costs.” The app matches recognized terms to the workbook's labels. When a term can mean more than one metric, or a metric appears in several sections, reply with the label or section you want. For unfamiliar quarterly wording, the local model can suggest an existing label for confirmation before the app returns a figure.
 
-   * Extracts text
-   * Builds vector index
-   * Stores structured data
-3. User asks a query
-4. Query is classified and routed:
+- Use **Advanced options** if you want to set a response style for generated answers.
 
-   * Structured → Pandas
-   * RAG → FAISS + LLM
-5. System returns:
+Ask follow-up questions in the same chat while using the same document selection. A follow-up uses recent turns to resolve references and searches the selected files again. Start a **New chat** to reset the context. Open **Chat history** to opt in to saving recent chats, including source excerpts, in this browser. Use **Clear saved chats** or turn off saving to remove them.
 
-   * Answer
-   * Sources
-   * Business insight
+Uploads, chunk metadata, and the search index persist locally. The sidebar loads saved documents when it opens. RAG searches within the chosen documents, checks relevance, retries once with a rewritten query if needed, and reports when it finds no relevant information.
 
----
+## API access
 
-## 🧪 Example Queries
+The UI and backend are intended for local, single-user use. The backend sends model requests to Ollama at `127.0.0.1:11434` and accepts only the two installed model tags above. Set the same `DOCUMENT_API_TOKEN` in both processes to require a bearer token for document routes. The API exposes a shared library, so a token grants access to the entire library. Use account and document-level authorization before offering access to separate users. The UI can reach a different backend URL through `DOCUMENT_API_URL`.
 
-### 📊 Structured
+## Tests
 
-* “What is the total revenue?”
-* “Give average sales by region”
-
-### 📄 RAG
-
-* “Summarize this document”
-* “What are the key insights?”
-
-### 💬 General
-
-* “What can you do?”
-
----
-
-## ⚡ Setup
-
-```bash
-git clone https://github.com/Singhsshweta/document-intelligence-api.git
-cd document-intelligence-api
-
-python -m venv venv
-venv\Scripts\activate   # Windows
-
-pip install -r requirements.txt
+```sh
+pip install -r requirements-dev.txt
+python -m pytest tests -q
 ```
 
-### Run Ollama
+The tests use fake embeddings and a fake LLM, so they do not need Ollama or a model download. The GitHub Actions matrix runs them on Windows, Linux, Apple Silicon macOS, and Intel macOS.
 
-```bash
-ollama run llama3:8b
-```
+## Author
 
-### Run Backend
-
-```bash
-uvicorn backend.main:app --reload
-```
-
-### Run Frontend
-
-```bash
-python frontend/app.py
-```
-
----
-
-## ⚠️ Limitations
-
-* No persistent storage
-* Basic structured query support
-* Single-user system
-
----
-
-## 🚀 Future Work
-
-* Advanced financial analytics
-* Chart & report generation
-* Persistent vector database
-* Multi-document comparison
-
----
-
-## 👩‍💻 Author
-
-Shweta Singh
-GitHub: https://github.com/Singhsshweta
-
----
-
-## 💡 Key Takeaway
-
-This project demonstrates how to design a **hybrid AI system that combines symbolic computation (Pandas) with neural retrieval (RAG)** to produce accurate and actionable results.
-
----
-
-⭐ If you find this useful, consider starring the repo!
+[Shweta Singh](https://github.com/Singhsshweta)
