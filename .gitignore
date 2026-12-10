@@ -19,3 +19,6 @@ uploads/
 
 # Logs
 *.log
+# runtime data (uploaded docs + vector index)
+data/
+.venv/
